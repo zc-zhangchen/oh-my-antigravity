@@ -92,9 +92,7 @@ TARGETS = {
 }
 
 
-def transform_go_source(text: str) -> str:
-    for old_pkg, new_pkg in PKG_MAP.items():
-        text = text.replace(f'"agy-unlocker/{old_pkg}"', f'"app/{new_pkg}"')
+def _apply_code_transforms(code: str) -> str:
     pkg_short = {
         "cert": "k1",
         "config": "k2",
@@ -106,11 +104,78 @@ def transform_go_source(text: str) -> str:
         "vault": "k8",
     }
     for old_p, new_p in pkg_short.items():
-        text = re.sub(rf"^package {old_p}\b", f"package {new_p}", text, flags=re.MULTILINE)
-        text = re.sub(rf"(?<![\w\-/\"'])\b{old_p}\.", f"{new_p}.", text)
+        code = re.sub(rf"^package {old_p}\b", f"package {new_p}", code, flags=re.MULTILINE)
+        code = re.sub(rf"\b{old_p}\.", f"{new_p}.", code)
     for old_sym, new_sym in SYMBOL_MAP.items():
-        text = re.sub(rf"\b{old_sym}\b", new_sym, text)
-    return text
+        code = re.sub(rf"\b{old_sym}\b", new_sym, code)
+    return code
+
+
+def _rewrite_code_only(text: str) -> str:
+    """Apply identifier rewrites to Go code, leaving literals and comments intact.
+
+    The previous implementation ran the package-qualifier regex over the whole
+    file.  That also rewrote string literals such as
+    "org.gnome.system.proxy.https" into "org.gnome.system.k4.https", so the
+    released Linux binaries asked gsettings for a nonexistent schema and
+    silently fell back to a direct connection.
+    """
+    out = []
+    code_start = 0
+    i, n = 0, len(text)
+
+    def flush_code(end: int) -> None:
+        out.append(_apply_code_transforms(text[code_start:end]))
+
+    while i < n:
+        ch = text[i]
+        rest = text[i:i + 2]
+        if rest == "//":
+            flush_code(i)
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(text[i:j])
+            i = code_start = j
+            continue
+        if rest == "/*":
+            flush_code(i)
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(text[i:j])
+            i = code_start = j
+            continue
+        if ch == "`":
+            flush_code(i)
+            j = text.find("`", i + 1)
+            j = n if j < 0 else j + 1
+            out.append(text[i:j])
+            i = code_start = j
+            continue
+        if ch in ('"', "'"):
+            flush_code(i)
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == ch:
+                    j += 1
+                    break
+                j += 1
+            out.append(text[i:j])
+            i = code_start = j
+            continue
+        i += 1
+    flush_code(n)
+    return "".join(out)
+
+
+def transform_go_source(text: str) -> str:
+    # Import paths live inside string literals, so rewrite those explicitly
+    # before the code-only pass; all other literal content stays untouched.
+    for old_pkg, new_pkg in PKG_MAP.items():
+        text = text.replace(f'"agy-unlocker/{old_pkg}"', f'"app/{new_pkg}"')
+    return _rewrite_code_only(text)
 
 
 def run_step(cmd, cwd, env=None):
